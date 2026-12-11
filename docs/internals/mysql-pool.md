@@ -38,22 +38,26 @@ $this->pool[$dsn] = new ConnectionPool(function () use ($dsn, $username, $passwo
 $pdo = $this->pool[$dsn]->get();
 ```
 
-如果 PDO 上存在 `last_time` 且已经过期, 当前实现会将其置空并放回池, 然后递归再取一次。未过期时会刷新:
+连接状态保存在 connector 的 `$states`（以 PDO 为键的 `WeakMap`）中。已登记的连接超过 `expire_at` 时, 向池归还 `null` 丢弃该连接, 然后递归再取一次。其余情况登记最新状态:
 
 ```php
-$pdo->last_time = time() + (($this->config['pool_wait_idle_time'] ?? 28800) - 10);
-$pdo->_dsn = $dsn;
+$this->states[$pdo] = [
+    'dsn' => $dsn,
+    'expire_at' => time() + (($this->config['pool_wait_idle_time'] ?? 28800) - 10),
+    'broken' => false,
+];
 ```
 
-`_dsn` 用于后续归还时找到对应连接池。
+`dsn` 用于后续归还时找到对应连接池。`isBreak()` 命中断线特征时将当前连接的 `broken` 置为 `true`。
 
 ## 归还连接
 
-`close()` 遍历 connector 的 `$links`, 按每个 PDO 的 `_dsn` 放回池:
+`close()` 遍历 connector 的 `$links`, 按 `$states` 中登记的 `dsn` 放回池, 断线连接归还 `null`:
 
 ```php
 foreach ($this->links as $link) {
-    $this->pool[$link->_dsn]->put($link);
+    $state = $this->states[$link];
+    $this->pool[$state['dsn']]->put($state['broken'] ? null : $link);
 }
 parent::close();
 ```
@@ -63,7 +67,7 @@ parent::close();
 ## 配置项
 
 - `pool_count`: 每个 DSN 的连接池容量, 默认 `64`。
-- `pool_wait_idle_time`: 连接最大空闲时间, 默认 `28800`; 实际刷新 `last_time` 时减 10 秒。
+- `pool_wait_idle_time`: 连接最大空闲时间, 默认 `28800`; 实际登记 `expire_at` 时减 10 秒。
 
 ## 生命周期边界
 
@@ -75,6 +79,6 @@ parent::close();
 
 - `pool_count` 应按 MySQL `max_connections`、worker 数和项目并发量一起估算。
 - `pool_wait_idle_time` 应小于或等于 MySQL `wait_timeout`。
-- 当前代码通过动态属性给 PDO 写入 `last_time` 和 `_dsn`; 如果运行环境限制动态属性, 需要重新验证兼容性。
+- 连接状态统一写入 `$states`, PDO 对象不附加属性; PDO 销毁后对应记录由 `WeakMap` 自动移除。
 - 连接过期分支会把 `null` 放回池后递归取连接, 这是当前源码行为; 调整前应先写运行级验证。
-- `close()` 依赖 `$links` 中的 PDO 带 `_dsn`; 如果外部绕过 connector 管理 PDO, 归还链可能不完整。
+- `close()` 依赖 `$links` 中的 PDO 已登记到 `$states`; 如果外部绕过 connector 管理 PDO, 归还链可能不完整。

@@ -13,6 +13,18 @@ class MysqlPool extends MysqlConnector{
      */
     protected array $pool = [];
 
+    /**
+     * 池内连接的状态：dsn 归属连接池，expire_at 闲置到期时间，broken 是否断线。连接销毁后对应记录自动移除。
+     * @var \WeakMap<\PDO, array{dsn: string, expire_at: int, broken: bool}> $states
+     */
+    protected \WeakMap $states;
+
+    public function __construct(array $config = [])
+    {
+        $this->states = new \WeakMap();
+        parent::__construct($config);
+    }
+
     protected function createPdo($dsn, $username, $password, $params)
     {
         if (!isset($this->pool[$dsn])) {
@@ -33,14 +45,16 @@ class MysqlPool extends MysqlConnector{
          * @var \PDO $pdo
          */
         $pdo = $this->pool[$dsn]->get();
-        if (isset($pdo->last_time) && $pdo->last_time <= time()) {
+        if (isset($this->states[$pdo]) && $this->states[$pdo]['expire_at'] <= time()) {
             // 闲置过期的连接按坏连接协议归还null，池会丢弃它并补建新连接
             $this->pool[$dsn]->put(null);
-            $pdo = $this->getRealPdo($dsn);
-        } else {
-            @$pdo->last_time = time() + (($this->config['pool_wait_idle_time'] ?? 28800) - 10);
+            return $this->getRealPdo($dsn);
         }
-        @$pdo->_dsn = $dsn;
+        $this->states[$pdo] = [
+            'dsn' => $dsn,
+            'expire_at' => time() + (($this->config['pool_wait_idle_time'] ?? 28800) - 10),
+            'broken' => false,
+        ];
         return $pdo;
     }
 
@@ -51,7 +65,7 @@ class MysqlPool extends MysqlConnector{
     {
         $break = parent::isBreak($e);
         if ($break && $this->linkID instanceof \PDO) {
-            @$this->linkID->_broken = true;
+            $this->states[$this->linkID]['broken'] = true;
         }
         return $break;
     }
@@ -60,7 +74,8 @@ class MysqlPool extends MysqlConnector{
     {
         foreach ($this->links as $link) {
             // 坏连接按协议归还null触发丢弃与补建，健康连接正常归还复用
-            $this->pool[$link->_dsn]->put(!empty($link->_broken) ? null : $link);
+            $state = $this->states[$link];
+            $this->pool[$state['dsn']]->put($state['broken'] ? null : $link);
         }
         parent::close();
     }
